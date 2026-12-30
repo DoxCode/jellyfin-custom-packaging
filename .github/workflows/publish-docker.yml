@@ -4,11 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publicar en GHCR privado y actualizar stable
+        description: Publicar en GHCR público y actualizar stable
         type: boolean
         default: false
       version:
         description: Versión para publicar (por ejemplo 12.4-custom.1.1)
+        type: string
+        required: false
+        default: ''
+      existing_digest:
+        description: Solo para recuperar una publicación ya subida (sha256 completo)
         type: string
         required: false
         default: ''
@@ -31,13 +36,15 @@ jobs:
       - name: Validar origen y parámetros
         env:
           PUBLISH: ${{ inputs.publish }}
+          EXISTING_DIGEST: ${{ inputs.existing_digest }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == DoxCode/jellyfin-custom-packaging && "$GITHUB_REF" == refs/heads/master ]]
           if [[ "$PUBLISH" == true ]]; then
             [[ "$CUSTOM_VERSION" =~ ^12\.4-custom\.[1-9][0-9]*\.[1-9][0-9]*$ && ${#CUSTOM_VERSION} -le 128 ]]
+            [[ -z "$EXISTING_DIGEST" || "$EXISTING_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           else
-            [[ -z "$CUSTOM_VERSION" ]] || { echo "Deja la versión vacía para probar"; exit 1; }
+            [[ -z "$CUSTOM_VERSION" && -z "$EXISTING_DIGEST" ]] || { echo "Deja la versión y el digest vacíos para probar"; exit 1; }
           fi
 
   test:
@@ -79,7 +86,7 @@ jobs:
 
   publish:
     needs: validate
-    if: inputs.publish
+    if: inputs.publish && inputs.existing_digest == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -92,7 +99,7 @@ jobs:
     steps:
       - *checkout
       - *sources
-      - name: Comprobar prueba previa, privacidad y versión
+      - name: Comprobar prueba previa y versión
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 ci/release.py check
@@ -104,17 +111,23 @@ jobs:
         run: python3 ci/release.py push
 
   verify:
-    needs: publish
+    needs: [validate, publish]
+    if: >-
+      !cancelled() && needs.validate.result == 'success' && inputs.publish &&
+      ((inputs.existing_digest == '' && needs.publish.result == 'success') ||
+       (inputs.existing_digest != '' && needs.publish.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
       packages: write
     steps:
       - *checkout
-      - name: Verificar descarga privada en limpio y promover stable
+      - name: Verificar descarga pública en limpio y promover stable
         env:
           GH_TOKEN: ${{ github.token }}
+          EXISTING_DIGEST: ${{ inputs.existing_digest }}
           EXPECTED_DIGEST: ${{ needs.publish.outputs.digest }}
           EXPECTED_ID: ${{ needs.publish.outputs.image_id }}
         run: python3 ci/release.py verify

@@ -34,8 +34,9 @@ def summary(message):
         print(message, file=output)
 
 
-def check_test():
-    sources = json.loads(Path("out/sources.json").read_text())
+def check_test(sources):
+    if not all(re.fullmatch(r"[0-9a-f]{40}", sources.get(key) or "") for key in ("packaging", "web", "server")):
+        raise SystemExit("Missing or invalid source revisions")
     path = REPO + "/actions/workflows/publish-docker.yml/runs"
     runs = api(f"{path}?branch=master&event=workflow_dispatch&status=success"
                f"&head_sha={sources['packaging']}&per_page=30")
@@ -60,7 +61,7 @@ def registry_headers():
 
 
 def registry(first=False):
-    # Read private tags and their actual manifest digests from the OCI registry.
+    # Read the tags and their actual manifest digests from the OCI registry.
     headers = registry_headers()
     names = set()
     url = ROOT + "tags/list?n=100"
@@ -95,17 +96,15 @@ def registry(first=False):
     return tags
 
 
-def check_private():
-    owner = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["repository"]["owner"]
-    scope = "orgs" if owner["type"] == "Organization" else "users"
-    try:
-        info = api(f"{scope}/DoxCode/packages/container/jellyfin-custom")
-    except HTTPError as error:
-        if error.code == 404:
-            return  # New or hidden package. Also test anonymous pull after upload.
-        raise
-    if info["visibility"] != "private":
-        raise SystemExit("GHCR package is not private")
+def image_sources(info):
+    labels = info["Config"]["Labels"]
+    if labels.get("org.opencontainers.image.source") != "https://github.com/DoxCode/jellyfin-custom-packaging":
+        raise SystemExit("Unexpected image source")
+    return {
+        "packaging": labels.get("org.opencontainers.image.revision"),
+        "web": labels.get("io.doxcode.jellyfin-web.revision"),
+        "server": labels.get("io.doxcode.jellyfin-server.revision"),
+    }
 
 
 def number(version):
@@ -153,7 +152,7 @@ def wait_for_tag(tag, digest):
             if error.code != 404:
                 raise
         time.sleep(5)
-    raise SystemExit(f"Could not verify private tag {tag}")
+    raise SystemExit(f"Could not verify digest for tag {tag}")
 
 
 def promote(version, digest):
@@ -178,20 +177,27 @@ def promote(version, digest):
 
 
 def verify(version):
-    digest = os.environ["EXPECTED_DIGEST"]
-    image_id = os.environ["EXPECTED_ID"]
-    wait_for_tag(version, digest)
+    existing = os.getenv("EXISTING_DIGEST", "")
+    digest = existing or os.environ["EXPECTED_DIGEST"]
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise SystemExit("Missing or invalid manifest digest")
+    tags = wait_for_tag(version, digest)
+    check_order(version, tags, promoting=True)
     ref = f"{IMAGE}:{version}"
+    # Keep registry credentials out of the pull, including on the recovery path.
     with tempfile.TemporaryDirectory() as config:
-        anonymous = subprocess.run(["docker", "--config", config, "pull", ref],
-                                   capture_output=True, text=True, timeout=300)
-        if anonymous.returncode == 0 or not re.search("denied|unauthorized|forbidden", anonymous.stderr, re.I):
-            raise SystemExit("Could not verify anonymous access denial")
-    login()
-    subprocess.run(["docker", "pull", ref], check=True, timeout=600)
+        subprocess.run(["docker", "--config", config, "pull", ref], check=True, timeout=600)
     info = json.loads(docker("image", "inspect", ref))[0]
-    if info["Id"] != image_id or f"{IMAGE}@{digest}" not in info["RepoDigests"]:
+    if f"{IMAGE}@{digest}" not in info["RepoDigests"]:
+        raise SystemExit("Downloaded manifest differs from the requested digest")
+    image_id = info["Id"]
+    if existing:
+        # A new workflow run has no outputs from the original build. Require
+        # the pinned manifest and the original three-commit test record.
+        check_test(image_sources(info))
+    elif image_id != os.environ["EXPECTED_ID"]:
         raise SystemExit("Downloaded image differs from tested image")
+    summary(f"Verified anonymous download of `{ref}@{digest}`")
     smoke(image_id)
     promote(version, digest)
 
@@ -199,11 +205,10 @@ def verify(version):
 def main(action):
     version = os.environ["CUSTOM_VERSION"]
     number(version)
-    check_private()
     if action == "verify":
         verify(version)
         return
-    check_test()
+    check_test(json.loads(Path("out/sources.json").read_text()))
     check_order(version, registry(first=True))
     if action == "push":
         image_id = Path("out/image.id").read_text().strip()

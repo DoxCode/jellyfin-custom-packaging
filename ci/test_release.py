@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -27,33 +28,23 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(version=version), self.assertRaises(SystemExit):
                 release.number(version)
 
-    @patch("release.api", return_value={"visibility": "public"})
-    @patch("release.Path.read_text", return_value='{"repository":{"owner":{"type":"User"}}}')
-    @patch.dict(os.environ, GITHUB_EVENT_PATH="event")
-    def test_public_package_blocks_push(self, *_):
-        with self.assertRaises(SystemExit):
-            release.check_private()
-
     @patch("release.summary")
     @patch("release.api")
-    @patch("release.Path.read_text")
-    def test_previous_run_must_match(self, read, api, summary):
-        sources = {"web": "a", "server": "b", "packaging": "c"}
-        read.return_value = json.dumps(sources)
+    def test_previous_run_must_match(self, api, summary):
+        sources = {"web": "a" * 40, "server": "b" * 40, "packaging": "c" * 40}
         runs = {"workflow_runs": [{"id": 4, "run_attempt": 2, "html_url": "test"}]}
         proof = proof_name(sources)
         for name, expired in ((proof + "-1", False), ("tested-a-other-2", False), (proof + "-2", True)):
             api.side_effect = [runs, {"artifacts": [{"name": name, "expired": expired}]}]
             with self.assertRaises(SystemExit):
-                release.check_test()
+                release.check_test(sources)
         api.side_effect = [runs, {"artifacts": [{"name": proof + "-2", "expired": False}]}]
-        release.check_test()
-        self.assertIn("head_sha=c", api.call_args_list[-2].args[0])
+        release.check_test(sources)
+        self.assertIn("head_sha=" + sources["packaging"], api.call_args_list[-2].args[0])
         summary.assert_called_once()
 
     @patch.dict(os.environ, CUSTOM_VERSION="12.4-custom.1.1")
-    @patch("release.check_private")
-    @patch("release.check_test", side_effect=SystemExit)
+    @patch("release.Path.read_text", return_value='{}')
     @patch("release.push")
     def test_missing_proof_prevents_push(self, push, *_):
         with self.assertRaises(SystemExit):
@@ -92,7 +83,86 @@ class ReleaseTests(unittest.TestCase):
         jobs = spec["jobs"]
         self.assertEqual(spec["permissions"], {"contents": "read"})
         self.assertNotIn("permissions", jobs["test"])
-        self.assertEqual(jobs["publish"]["if"], "inputs.publish")
-        self.assertEqual(jobs["verify"]["needs"], "publish")
+        self.assertEqual(jobs["publish"]["if"], "inputs.publish && inputs.existing_digest == ''")
+        self.assertEqual(jobs["verify"]["needs"], ["validate", "publish"])
+        self.assertIn("needs.validate.result == 'success'", jobs["verify"]["if"])
+        self.assertIn("inputs.existing_digest != '' && needs.publish.result == 'skipped'", jobs["verify"]["if"])
+        self.assertEqual(jobs["verify"]["permissions"]["actions"], "read")
         self.assertEqual(jobs["test"]["steps"][2], jobs["publish"]["steps"][3])
         self.assertIn("docker amd64 --local", jobs["test"]["steps"][2]["run"])
+
+
+class PublicVerificationTests(unittest.TestCase):
+    version = "12.4-custom.1.1"
+    digest = "sha256:" + "d" * 64
+
+    def setUp(self):
+        env = patch.dict(os.environ, EXPECTED_DIGEST=self.digest, EXPECTED_ID="tested", EXISTING_DIGEST="")
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("wait_for_tag", "docker", "summary", "smoke", "promote", "login", "api", "push"):
+            mock = patch.object(release, name)
+            setattr(self, name, mock.start())
+            self.addCleanup(mock.stop)
+        run = patch("release.subprocess.run")
+        self.run_docker = run.start()
+        self.addCleanup(run.stop)
+        self.wait_for_tag.return_value = {self.version: self.digest}
+        self.info = {
+            "Id": "tested",
+            "RepoDigests": [f"{release.IMAGE}@{self.digest}"],
+            "Config": {"Labels": {
+                "org.opencontainers.image.source": "https://github.com/DoxCode/jellyfin-custom-packaging",
+                "org.opencontainers.image.revision": "c" * 40,
+                "io.doxcode.jellyfin-web.revision": "a" * 40,
+                "io.doxcode.jellyfin-server.revision": "b" * 40,
+            }},
+        }
+        self.docker.side_effect = lambda *_: json.dumps([self.info])
+
+    def test_public_pull_with_empty_config(self):
+        release.verify(self.version)
+        self.login.assert_not_called()
+        args = self.run_docker.call_args.args[0]
+        self.assertEqual(args[:2], ["docker", "--config"])
+        self.assertEqual(args[3:], ["pull", f"{release.IMAGE}:{self.version}"])
+        self.assertTrue(self.run_docker.call_args.kwargs["check"])
+        self.smoke.assert_called_once_with("tested")
+        self.promote.assert_called_once_with(self.version, self.digest)
+
+    def test_failed_anonymous_pull_never_falls_back_to_login(self):
+        self.run_docker.side_effect = subprocess.CalledProcessError(1, ["docker", "pull"])
+        with self.assertRaises(subprocess.CalledProcessError):
+            release.verify(self.version)
+        self.login.assert_not_called()
+        self.promote.assert_not_called()
+
+    def test_recovery_checks_original_proof_without_republishing(self):
+        os.environ.update(EXISTING_DIGEST=self.digest, EXPECTED_DIGEST="", EXPECTED_ID="")
+        proof = proof_name(release.image_sources(self.info))
+        runs = {"workflow_runs": [{"id": 2, "run_attempt": 1, "html_url": "test"}]}
+        self.api.side_effect = [runs, {"artifacts": [{"name": proof + "-1", "expired": False}]}]
+        release.verify(self.version)
+        self.assertIn("head_sha=" + "c" * 40, self.api.call_args_list[0].args[0])
+        self.push.assert_not_called()
+        self.smoke.assert_called_once_with("tested")
+        self.promote.assert_called_once_with(self.version, self.digest)
+
+    def test_recovery_without_proof_stops_before_execution(self):
+        os.environ["EXISTING_DIGEST"] = self.digest
+        self.api.return_value = {"workflow_runs": []}
+        with self.assertRaises(SystemExit):
+            release.verify(self.version)
+        self.smoke.assert_not_called()
+        self.promote.assert_not_called()
+
+    def test_wrong_id_or_digest_blocks_promotion(self):
+        self.info["Id"] = "other"
+        with self.assertRaises(SystemExit):
+            release.verify(self.version)
+        os.environ["EXISTING_DIGEST"] = self.digest
+        self.info["RepoDigests"] = []
+        with self.assertRaises(SystemExit):
+            release.verify(self.version)
+        self.smoke.assert_not_called()
+        self.promote.assert_not_called()
