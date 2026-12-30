@@ -11,6 +11,8 @@ from email.utils import format_datetime, localtime
 from git import Repo
 from os import getenv
 import os.path
+import platform
+import re
 from packaging.version import Version
 from subprocess import run, PIPE
 import sys
@@ -463,13 +465,9 @@ def build_docker(
         else:
             imagename = f"{configurations['docker']['imagename']}:{jellyfin_version}-{_build_arch}"
 
-        # Clean up any existing qemu static image
-        log(
-            f">>> {docker_run_cmd} --privileged linuxserver/qemu-static --reset -p yes"
-        )
-        os.system(
-            f"{docker_run_cmd} --privileged linuxserver/qemu-static --reset -p yes"
-        )
+        # A native AMD64 build does not need privileged binfmt registration.
+        if _build_arch != "amd64" or platform.machine().lower() not in ("amd64", "x86_64"):
+            _run_or_exit(f"{docker_run_cmd} --privileged linuxserver/qemu-static --reset -p yes")
         log("")
 
         # Prepare the list of build-args
@@ -492,6 +490,24 @@ def build_docker(
 
         if local:
             build_args.append("--load")
+            if getenv("DOXCODE_BUILD") == "1":
+                if framework_versions != {"NODEJS_VERSION": 24, "DOTNET_VERSION": 10.0}:
+                    sys.exit("Expected Node.js 24 and .NET 10. Check submodule history.")
+                repo = Repo(repo_root_dir)
+                version = getenv("CUSTOM_VERSION") or "12.4-test"
+                if not re.fullmatch(r"12\.4-(test|custom\.[1-9][0-9]*\.[1-9][0-9]*)", version):
+                    sys.exit("Invalid Docker version")
+                os.makedirs("out", exist_ok=True)
+                build_args.extend([
+                    "--iidfile out/image.id",
+                    "--label org.opencontainers.image.source=https://github.com/DoxCode/jellyfin-custom-packaging",
+                    f"--label org.opencontainers.image.revision={repo.head.commit.hexsha}",
+                    f"--label org.opencontainers.image.version={version}",
+                    "--label org.opencontainers.image.title=Jellyfin-Custom",
+                ])
+                for module in repo.submodules:
+                    if module.name in ("jellyfin-web", "jellyfin-server"):
+                        build_args.append(f"--label io.doxcode.{module.name}.revision={module.module().head.commit.hexsha}")
 
         build_args = ' '.join(build_args)
 

@@ -1,0 +1,120 @@
+name: Build & Publish Jellyfin Custom
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publicar en GHCR privado y actualizar stable
+        type: boolean
+        default: false
+      version:
+        description: Versión para publicar (por ejemplo 12.4-custom.1.1)
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jellyfin-stable-${{ inputs.publish && 'publish' || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  CUSTOM_VERSION: ${{ inputs.version }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Validar origen y parámetros
+        env:
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == DoxCode/jellyfin-custom-packaging && "$GITHUB_REF" == refs/heads/master ]]
+          if [[ "$PUBLISH" == true ]]; then
+            [[ "$CUSTOM_VERSION" =~ ^12\.4-custom\.[1-9][0-9]*\.[1-9][0-9]*$ && ${#CUSTOM_VERSION} -le 128 ]]
+          else
+            [[ -z "$CUSTOM_VERSION" ]] || { echo "Deja la versión vacía para probar"; exit 1; }
+          fi
+
+  test:
+    needs: validate
+    if: ${{ !inputs.publish }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &sources
+        name: Seleccionar y comprobar fuentes
+        id: sources
+        env:
+          SOURCE_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+        run: python3 ci/sources.py
+      - &build
+        name: Compilar y probar Linux AMD64
+        env:
+          DOXCODE_BUILD: '1'
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          python -m pip install -r requirements.txt
+          python -B -m unittest discover -s ci
+          docker buildx version
+          python build.py v12.4 docker amd64 --local
+          python ci/smoke.py "$(cat out/image.id)"
+      - name: Registrar los commits validados
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.sources.outputs.proof }}-${{ github.run_attempt }}
+          path: out/sources.json
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: validate
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      image_id: ${{ steps.push.outputs.image_id }}
+    steps:
+      - *checkout
+      - *sources
+      - name: Comprobar prueba previa, privacidad y versión
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/release.py check
+      - *build
+      - name: Publicar solo el ID probado con su versión única
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/release.py push
+
+  verify:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - *checkout
+      - name: Verificar descarga privada en limpio y promover stable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_DIGEST: ${{ needs.publish.outputs.digest }}
+          EXPECTED_ID: ${{ needs.publish.outputs.image_id }}
+        run: python3 ci/release.py verify

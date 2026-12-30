@@ -1,0 +1,13 @@
+**
+!jellyfin-server/
+!jellyfin-server/**
+!jellyfin-web/
+!jellyfin-web/**
+**/.git
+**/.github
+**/.env
+**/.env.*
+**/.npmrc.local
+**/node_modules
+**/obj
+jellyfin-web/dist

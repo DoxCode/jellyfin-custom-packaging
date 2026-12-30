@@ -1,3 +1,33 @@
+# Jellyfin Custom de DoxCode
+
+El workflow **Build & Publish Jellyfin Custom** produce una imagen Linux AMD64 con Web, Server y FFmpeg 8. La imagen privada se distribuye en `ghcr.io/doxcode/jellyfin-custom`. El proceso termina en GHCR y no modifica Portainer.
+
+## Preparación
+
+1. Revisa y aprueba los PR de Server y Web de `custom` a `master` dentro de los forks de DoxCode. Comprueba la API, los subtítulos y el slider antes de publicar.
+2. Integra Packaging en su rama predeterminada `master`. Revisa que Actions permita la ejecución manual y que los workflows oficiales permanezcan archivados. Comprueba que el paquete esté libre o sea privado y que Packaging tenga permiso de escritura.
+3. Si alguno de los dos repositorios de fuentes es privado, configura en Packaging el secreto de Actions `SOURCE_READ_TOKEN` con lectura de contenido de ambos forks. Para publicar se usa el `GITHUB_TOKEN` de la ejecución.
+4. Comprueba que la cuenta tenga acceso al paquete y limita la herencia de permisos si el repositorio vinculado tiene lectores adicionales.
+
+## Probar y publicar
+
+En **Actions → Build & Publish Jellyfin Custom → Run workflow**, selecciona `master`.
+
+| Operación | `publish` | `version` |
+|---|---|---|
+| Compilar y probar | Desmarcado | Vacía |
+| Publicar con autorización | Marcado | `12.4-custom.1.1` para la primera versión |
+
+La prueba obtiene el último commit de cada `master` con historial completo. No uses los punteros antiguos ni `checkout.py` para una publicación personalizada. Consulta los tres SHA en el resumen de Actions. La prueba guarda solo el listado de commits como artefacto durante 30 días.
+
+La publicación busca una prueba válida entre las últimas 30 ejecuciones satisfactorias de ese commit de Packaging. Si cambió alguna fuente o caducó la prueba, vuelve a probar. El proceso recompila, comprueba la imagen por ID y publica la etiqueta numerada. Otro runner comprueba que la descarga anónima se rechaza, descarga la versión con autenticación, contrasta el digest y el ID y repite las pruebas antes de actualizar `stable`.
+
+Usa números positivos crecientes en `12.4-custom.N.M`. Incrementa N para una nueva entrega y M para una recompilación. Si falla la verificación tras subir la versión, revisa el resumen y reintenta solo el trabajo fallido con los mismos datos. Si hace falta reconstruir, usa otra versión. No sobrescribas etiquetas numeradas. Conserva el digest y el enlace a la ejecución junto a los tres SHA.
+
+Para validar cambios del workflow sin publicar, instala los requisitos de Python en un entorno virtual y ejecuta `python -B -m unittest discover -s ci`. Las pruebas locales simulan la construcción. La verificación real necesita Docker y GitHub Actions.
+
+## Referencia del proyecto original
+
 <h1 align="center">Jellyfin Packaging</h1>
 <h3 align="center">Part of Jellyfin: The Free Software Media System</h3>
 
